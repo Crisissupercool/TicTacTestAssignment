@@ -165,7 +165,19 @@ Im **Artefakt** darf sich nichts unterscheiden. Sonst wäre das, was auf staging
 | `config.js` | geändert (in-place) | neuer Eintrag `environment: "staging"` für den Hinweis im Frontend |
 | CloudFormation-Stack (Bucket) | unverändert | Der Name `tictactest-frontend` bleibt (`frontend_stack_name`). Ein neuer Name hätte Bucket und Frontend-URL neu erstellt |
 
-☐ Tatsächliche Ausgabe von `tofu plan` hier kurz festhalten.
+Tatsächliche Ausgabe von `tofu plan` in `infra/envs/staging` (2026-12-09), wie erwartet:
+
+```text
+# aws_cloudformation_stack.frontend has moved to module.tictactest.aws_cloudformation_stack.frontend
+# terraform_data.empty_bucket_on_destroy has moved to module.tictactest.terraform_data.empty_bucket_on_destroy
+# module.tictactest.aws_eip.console will be updated in-place            (Tags)
+# module.tictactest.aws_instance.console will be updated in-place       (Tags, neue Security Group)
+# module.tictactest.aws_s3_object.config will be updated in-place       (+ environment: "staging")
+# module.tictactest.aws_security_group.console must be replaced         (name_prefix tictactest- -> tictactest-staging-)
+Plan: 1 to add, 3 to change, 1 to destroy.
+```
+
+Die Instanz (`i-095dd2f4e9e345e7b`), die Elastic IP (`52.86.209.251`) und der Bucket bleiben erhalten.
 
 ### Isolation
 
