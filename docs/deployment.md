@@ -14,14 +14,86 @@
 | Infrastruktur (Instanz, IP, Bucket, Dienst) | OpenTofu, Ordner [`infra/`](../infra) | lokal mit `tofu apply`, selten |
 | Applikation (Jar, Frontend) | Deploy-Workflow / `tictactest-deploy` | bei jedem Release |
 
+> **Seit Auftrag 324-2/324-3 gibt es zwei Umgebungen.** Der folgende Abschnitt beschreibt den aktuellen Ablauf. Die Abschnitte danach stammen aus den Web-App-Aufträgen; wo sie abweichen (z. B. Variablen auf Repository-Ebene, Vergleich mit dem vorherigen Tag), gilt dieser Abschnitt.
+
+## Zwei Umgebungen: staging und prod
+
+```
+Tag vX.Y.Z ─► Release (Pre-Release) ─► staging: Deploy + Smoke-Tests ─► Freigabe ─► prod: Deploy + Smoke-Tests ─► Release «freigegeben»
+                                         (automatisch)                  (Reviewer)
+```
+
+- [`release.yml`](../.github/workflows/release.yml) baut einmal und ruft für beide Umgebungen denselben Job [`deploy.yml`](../.github/workflows/deploy.yml) auf. Unterschiede kommen nur aus dem GitHub Environment (`environment: staging` / `prod`).
+- **Pro Teil wird mit der Version verglichen, die in dieser Umgebung läuft** (`version.txt` von Backend und Frontend), nicht mit dem vorherigen Tag. Ein abgelehnter Release, der nie auf prod war, wird so bei der nächsten Promotion mitgenommen.
+- **Smoke-Tests** nach jedem Deployment, nur lesend: Backend- und Frontend-Version, Startseite, `config.js` zeigt auf die eigene Web-Konsole, Web-Konsole erreichbar, Prüfsumme des Jars auf der Instanz = Release-Asset. Der Report liegt als Artefakt `smoke-report-<umgebung>` am Lauf.
+- `concurrency: deploy-<umgebung>`: nie zwei Deployments in dieselbe Umgebung, staging und prod dürfen parallel.
+- Manuell: Actions → **Deploy** → Umgebung und Version (Rollback, Wiederaufbau).
+
+### Gates und ihre Umsetzung
+
+| Gate | Umsetzung in der Pipeline |
+| --- | --- |
+| Tests grün, bevor ein Release entsteht | technisch: Job `build` in `release.yml` (`gradlew build`) |
+| staging-Deployment und Smoke-Tests grün | technisch: Job `prod` hat `needs: staging`, bei Fehler gibt es keine Freigabe |
+| Abnahme auf staging bestanden | organisatorisch (Abnahme, Testprotokoll aus Auftrag 450-2); technisch erzwungen über die Freigabe |
+| Freigabe durch verantwortliche Person | technisch: Environment `prod` mit *Required reviewers* |
+| Abgelehnter Release erreicht prod nicht, auch nicht manuell | technisch: Release bleibt Pre-Release; der Schritt «Gate prod» in `deploy.yml` lehnt manuelle prod-Deployments von Pre-Releases ab |
+| prod läuft danach korrekt | technisch: Smoke-Tests gegen prod |
+
+Die freigebende Person findet den Smoke-Report von staging als Artefakt im **selben Lauf**, auf dem sie freigibt. Das Abnahmeprotokoll wird an den Release angehängt.
+
+### GitHub Environments, Variablen und Secrets
+
+| Wo | Was |
+| --- | --- |
+| Environment-Variablen `staging` und `prod` (gleiche Namen) | `INSTANCE_ID`, `S3_BUCKET`, `VERSION_URL`, `PLAY_URL`, `CONSOLE_URL` = OpenTofu-Outputs |
+| Repository-Variable | `AWS_REGION` (für beide gleich) |
+| Repository-Secrets | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`: beide Umgebungen liegen im selben Lab-Konto |
+| Environment-Secrets | keine nötig. Bei getrennten AWS-Konten oder SSH-Schlüsseln kämen sie hierhin, damit ein staging-Job nie prod erreicht |
+| nicht in GitHub | State-Dateien, das Lab-Passwort |
+| Schutz von `prod` | *Required reviewers*; *Deployment branches and tags*: Branch `main` (manuelles Deploy) und Tags `v*` (auch Hotfix-Tags) |
+
+Nach `tofu destroy` + `tofu apply` einer Umgebung ändern sich alle fünf Variablen dieser Umgebung (neue IP, neuer Bucket, neue Instanz). [`infra/update-github-env.sh <umgebung>`](../infra/update-github-env.sh) liest die Outputs und setzt sie im richtigen Environment. So wird keiner vergessen. Danach die aktuelle Version mit **Deploy** neu ausrollen.
+
+**Abgelaufene Credentials bei später Freigabe:** Die Freigabe kann Tage nach dem staging-Deployment kommen. Der prod-Job prüft zuerst den AWS-Zugang und bricht sofort mit einer klaren Meldung ab. Vorgehen: Lab starten, die drei Secrets erneuern, im Release-Lauf *Re-run failed jobs*. Der neu gestartete Job verwendet die neuen Secrets und dieselben Release-Artefakte, es wird nichts neu gebaut. Besser: vor dem Freigeben die Secrets erneuern.
+
+### Hotfix – Notfall-Anleitung
+
+1. Laufende prod-Version feststellen: `curl <prod VERSION_URL>` → z. B. `1.2.0`.
+2. Branch vom prod-Stand: `git switch -c hotfix/v1.2.x v1.2.0`.
+3. Regressionstest schreiben, der den Fehler zeigt: `./gradlew test` muss **rot** sein. Dann den Fix, Test grün. Commit.
+4. `git push -u origin hotfix/v1.2.x`, dann `git tag v1.2.1 && git push origin v1.2.1`. Der Release-Lauf baut aus dem Hotfix-Branch (ohne Änderungen von `main`), deployt nach staging (Test des Hotfix) und wartet auf die Freigabe.
+5. Freigeben → prod erhält nur den Fix (Vergleich mit der laufenden Version `1.2.0`).
+6. Fix nach `main`: `git switch main && git cherry-pick -x <fix-commit>`, als PR mergen.
+7. staging zurück auf den Stand vor dem Hotfix: **Deploy** manuell mit staging und der Version, die dort in der Abnahme war, oder einen neuen Release von `main` erstellen (enthält den Fix).
+8. Prüfen: prod meldet `1.2.1`, der nächste Release von `main` enthält den Fix.
+
+### Vermutungen aus Auftrag 324-1 geprüft
+
+| Frage | Erwartung | Beobachtet |
+| --- | --- | --- |
+| Release, wenn der Tag nicht auf `main` liegt? | ja, `push: tags` gilt für jeden Branch (die Workflow-Datei muss im getaggten Commit liegen) | ☐ |
+| Womit vergleicht die Änderungserkennung beim Hotfix? | mit der Version, die in der Zielumgebung läuft (prod `1.2.0`), das ist richtig | ☐ |
+| Welcher Release ist «Latest»? Rolle fürs Deployment? | wird nach dem Entfernen der Pre-Release-Markierung automatisch bestimmt. Fürs Deployment egal: deployt wird immer eine ausdrückliche Version, nach einem Neustart läuft `current.jar` | ☐ |
+| Was steht im Changelog? | `--generate-notes` vergleicht mit einem Vorgänger-Tag, beim Hotfix eventuell mit dem falschen | ☐ |
+
+### Nachweis (Auftrag 324-3, Teil 5)
+
+| Fall | staging vorher → nachher | prod vorher → nachher | Workflow-Lauf |
+| --- | --- | --- | --- |
+| 1 Normale Promotion (Prüfsumme gleich) | | | ☐ |
+| 2 Abgelehnter Release und Überspringen | | | ☐ |
+| 3 Fehlgeschlagenes Gate (Smoke-Test staging rot) | | | ☐ |
+| 4 Hotfix | | | ☐ |
+| 5 Rollback auf prod | | | ☐ |
+
 ## Aufbau von `infra/`
 
 | Datei | Inhalt |
 | --- | --- |
-| `versions.tf`, `variables.tf` | Provider, Region, Instanztyp, ttyd-Version und -Prüfsumme |
-| `main.tf` | Instanz (`LabInstanceProfile` über `data`), Security Group, Elastic IP, S3-Bucket mit Website (als CloudFormation-Stack, siehe unten), `config.js` |
-| `outputs.tf` | Adressen und IDs |
-| `user_data.sh.tftpl`, `files/` | Einrichtung beim ersten Start: Corretto 25, nginx, ttyd (fest + SHA-256), systemd-Unit, `tictactest-deploy` |
+| `modules/tictactest/` | das Modul: Instanz (`LabInstanceProfile` über `data`), Security Group, Elastic IP, S3-Bucket mit Website (als CloudFormation-Stack, siehe unten), `config.js`, Einrichtung (`user_data.sh.tftpl`, `files/`: Corretto 25, nginx, ttyd fest + SHA-256, systemd-Unit, `tictactest-deploy`) |
+| `envs/staging/`, `envs/prod/` | Root-Modul pro Umgebung: Provider, Werte der Umgebung, Outputs, eigener State |
+| `update-github-env.sh` | Outputs → GitHub-Environment-Variablen |
 
 Instanz, Dienst und Deploy-Skript:
 

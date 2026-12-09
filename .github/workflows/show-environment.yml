@@ -1,0 +1,33 @@
+# Zeigt, dass ein Job je nach Environment andere Werte erhaelt (Auftrag 324-2, Teil 4).
+# Gibt nur Variablen aus, nie Secrets. Fuer prod ist die Freigabe noetig.
+name: Show environment
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        type: choice
+        options: [staging, prod]
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  show:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Variablen dieser Umgebung
+        env:
+          TARGET: ${{ inputs.environment }}
+          INSTANCE_ID: ${{ vars.INSTANCE_ID }}
+          S3_BUCKET: ${{ vars.S3_BUCKET }}
+          PLAY_URL: ${{ vars.PLAY_URL }}
+          CONSOLE_URL: ${{ vars.CONSOLE_URL }}
+          VERSION_URL: ${{ vars.VERSION_URL }}
+        run: |
+          {
+            echo "| Variable ($TARGET) | Wert |"; echo "| --- | --- |"
+            for v in INSTANCE_ID S3_BUCKET PLAY_URL CONSOLE_URL VERSION_URL; do echo "| $v | ${!v} |"; done
+          } | tee -a "$GITHUB_STEP_SUMMARY"

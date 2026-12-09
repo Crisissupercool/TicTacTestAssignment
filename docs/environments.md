@@ -137,6 +137,40 @@ Im **Artefakt** darf sich nichts unterscheiden. Sonst wäre das, was auf staging
 
 ---
 
+## Umsetzung: zwei Umgebungen (Auftrag 324-2)
+
+### Ansatz
+
+| Ansatz | Falsches `tofu destroy` | Übernahme der bestehenden Umgebung |
+| --- | --- | --- |
+| **Modul + Ordner pro Umgebung** (gewählt) | trifft nur die Umgebung des Ordners, in dem man steht. Der Ordnername (`envs/prod`) zeigt deutlich, wo man ist | State-Datei in `envs/staging/` kopieren, `moved`-Blöcke für die neuen Adressen (`module.tictactest.…`) |
+| Ein Root-Modul + `.tfvars` | ein State für alles, wenn man nicht selbst getrennte Backends/State-Pfade angibt: Mit der falschen `-var-file` überschreibt oder zerstört man die andere Umgebung | wenig Aufwand, aber die Trennung hängt an der Disziplin beim Aufruf |
+| Workspaces | trifft den gerade gewählten Workspace. Welcher das ist, sieht man nicht auf den ersten Blick (`tofu workspace show`) | bestehender State wird zum Workspace `default`, umbenennen ist umständlich |
+
+**Entscheid: Modul + Ordner.** Getrennte States sind physisch getrennte Dateien, die Ressourcen stehen nur einmal im Modul ([`infra/modules/tictactest`](../infra/modules/tictactest)), und die Root-Module ([`envs/staging`](../infra/envs/staging), [`envs/prod`](../infra/envs/prod)) enthalten nur die Werte der Umgebung.
+
+`lifecycle { prevent_destroy }` nur für prod geht mit diesem Ansatz **nicht**: `lifecycle` muss ein fester Wert sein und gilt für alle Aufrufe des Moduls. Ersatz: `disable_api_termination` ist für prod gesetzt. Die prod-Instanz lässt sich weder in der Konsole noch mit `tofu destroy` löschen, bis man den Schutz bewusst aufhebt.
+
+### Übernahme der bestehenden Umgebung als staging
+
+1. State gesichert, dann `infra/terraform.tfstate` nach `infra/envs/staging/terraform.tfstate` kopiert.
+2. `moved`-Blöcke in [`envs/staging/main.tf`](../infra/envs/staging/main.tf) für alle 6 Ressourcen.
+3. `tofu init`, `tofu plan`, dann `tofu apply`.
+
+| Ressource | Plan | Begründung |
+| --- | --- | --- |
+| alle 6 | *has moved to module.tictactest…* | nur neue Adresse im State, in AWS keine Änderung |
+| Security Group | **ersetzt** (neu vor alt) | neuer Namenspräfix `tictactest-staging-`. In Kauf genommen: weder URL noch Instanz ändern sich, die Instanz bekommt nur die neue Gruppe |
+| Instanz, Elastic IP | geändert (in-place) | neue Tags `Environment = staging`, `Name = tictactest-staging` |
+| `config.js` | geändert (in-place) | neuer Eintrag `environment: "staging"` für den Hinweis im Frontend |
+| CloudFormation-Stack (Bucket) | unverändert | Der Name `tictactest-frontend` bleibt (`frontend_stack_name`). Ein neuer Name hätte Bucket und Frontend-URL neu erstellt |
+
+☐ Tatsächliche Ausgabe von `tofu plan` hier kurz festhalten.
+
+### Isolation
+
+☐ staging mit `tofu destroy` / `tofu apply` neu aufgebaut, während prod erreichbar blieb (Zeitpunkt, Prüfung von prod).
+
 ## Checkliste
 
 - [x] Diskussionsfragen aus Teil 1 beantwortet (☐ Ergebnisse aus dem Plenum ergänzen)

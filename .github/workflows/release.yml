@@ -1,5 +1,6 @@
-# Tag v* -> GitHub-Release mit Jar und Frontend-Archiv.
-# Das Deployment (deploy.yml) startet erst, wenn dieser Workflow erfolgreich war.
+# Tag v* (auf main oder auf einem Hotfix-Branch) -> GitHub-Release mit Jar und Frontend-Archiv
+# -> automatisch nach staging -> nach Freigabe (Required Reviewer) nach prod.
+# Ein Push ohne Tag deployt nichts. Die Artefakte werden einmal gebaut und unveraendert befoerdert.
 name: Release
 
 on:
@@ -56,6 +57,7 @@ jobs:
           name: release-assets
           path: assets
 
+      # als Pre-Release = Kandidat. Erst das erfolgreiche prod-Deployment entfernt die Markierung.
       - name: GitHub-Release erstellen
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -63,4 +65,26 @@ jobs:
           # die Dateien liegen je nach Artifact-Struktur in Unterordnern
           find assets -type f \( -name '*.jar' -o -name '*.zip' \) -print0 \
             | xargs -0 gh release create "$GITHUB_REF_NAME" \
-                --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+                --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --prerelease
+
+  staging:
+    needs: release
+    permissions:
+      contents: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: staging
+      version: ${{ github.ref_name }}
+    secrets: inherit
+
+  # wartet auf die Freigabe (Environment prod: Required Reviewer). Laeuft nur, wenn staging
+  # inklusive Smoke-Tests gruen war. Abgelehnt = "Reject" bei der Freigabe.
+  prod:
+    needs: staging
+    permissions:
+      contents: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: prod
+      version: ${{ github.ref_name }}
+    secrets: inherit

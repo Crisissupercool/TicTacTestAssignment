@@ -1,99 +1,126 @@
-# Deployment der Release-Artefakte (kein Neubau, keine Infrastruktur-Aenderung).
-#   - automatisch: nachdem der Workflow "Release" erfolgreich war (nur Tags, nie ein Push auf main)
-#   - manuell:     Version eingeben, Backend und Frontend dieser Version werden deployt (Rollback)
-# Zugangsdaten: docs/deployment.md, Abschnitt "Secrets-Konzept".
+# Deployment der Release-Artefakte in EINE Umgebung (staging oder prod). Kein Neubau,
+# keine Infrastruktur-Aenderung. Alle Werte kommen aus dem GitHub Environment.
+#   - aus release.yml: jeder Release nach staging, danach nach prod (mit Freigabe)
+#   - manuell: Umgebung und Version waehlen (Rollback, Wiederaufbau nach tofu destroy)
+# Ein einziger Job pro Umgebung: so genuegt fuer prod eine einzige Freigabe.
 name: Deploy
 
 on:
-  workflow_run:
-    workflows: [Release]
-    types: [completed]
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
+      environment:
+        description: Zielumgebung
+        type: choice
+        options: [staging, prod]
+        required: true
       version:
-        description: 'Zu deployende Version, z. B. 1.2.0'
+        description: 'Version, z. B. 1.2.0'
         required: true
 
-# nie zwei Deployments gleichzeitig; ein zweites wartet, bis das erste fertig ist
-concurrency:
-  group: deploy
-  cancel-in-progress: false
-
 permissions:
-  contents: read
+  contents: write   # Release lesen und nach erfolgreicher Promotion als freigegeben markieren
 
 jobs:
-  changes:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+  deploy:
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.detect.outputs.version }}
-      backend: ${{ steps.detect.outputs.backend }}
-      frontend: ${{ steps.detect.outputs.frontend }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0   # alle Tags werden gebraucht, um den vorherigen Release zu finden
-
-      - id: detect
-        env:
-          EVENT: ${{ github.event_name }}
-          INPUT_VERSION: ${{ inputs.version }}
-          RUN_TAG: ${{ github.event.workflow_run.head_branch }}
-        run: |
-          version="${INPUT_VERSION:-$RUN_TAG}"
-          version="${version#v}"
-          # Eingabe pruefen: geht spaeter in einen Shell-Befehl auf der Instanz
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Ungueltige Version '$version' (erwartet: 1.2.3)"; exit 1
-          fi
-          tag="v$version"
-          git rev-parse -q --verify "refs/tags/$tag" >/dev/null || { echo "::error::Tag $tag existiert nicht"; exit 1; }
-
-          backend=false; frontend=false
-          if [ "$EVENT" = workflow_dispatch ]; then
-            backend=true; frontend=true            # gezieltes Deployment: immer beides
-          else
-            # Vergleich mit dem vorherigen Release-Tag, nicht mit dem letzten Commit
-            prev=$(git describe --tags --abbrev=0 --match 'v*' "$tag^" 2>/dev/null || true)
-            if [ -z "$prev" ]; then
-              echo "Erster Release, es gibt keinen Vorgaenger"
-              backend=true; frontend=true
-            else
-              files=$(git diff --name-only "$prev" "$tag")
-              echo "Aenderungen $prev..$tag:"; echo "$files"
-              # Backend = alles, was das Jar veraendert (inkl. Build-Dateien)
-              grep -Eq '^(src/main/|build\.gradle$|settings\.gradle$|gradle\.properties$|gradle/|gradlew)' <<< "$files" && backend=true
-              grep -q '^frontend/' <<< "$files" && frontend=true
-            fi
-          fi
-          {
-            echo "version=$version"; echo "backend=$backend"; echo "frontend=$frontend"
-          } >> "$GITHUB_OUTPUT"
-          echo "Deploy $tag: backend=$backend, frontend=$frontend" >> "$GITHUB_STEP_SUMMARY"
-
-  backend:
-    needs: changes
-    if: needs.changes.outputs.backend == 'true'
-    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ vars.PLAY_URL }}
+    # nie zwei Deployments in dieselbe Umgebung gleichzeitig; verschiedene Umgebungen duerfen parallel
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
     env:
-      VERSION: ${{ needs.changes.outputs.version }}
+      TARGET: ${{ inputs.environment }}
+      INPUT_VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
       AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
       AWS_DEFAULT_REGION: ${{ vars.AWS_REGION }}
       INSTANCE_ID: ${{ vars.INSTANCE_ID }}
+      S3_BUCKET: ${{ vars.S3_BUCKET }}
       VERSION_URL: ${{ vars.VERSION_URL }}
+      PLAY_URL: ${{ vars.PLAY_URL }}
+      CONSOLE_URL: ${{ vars.CONSOLE_URL }}
     steps:
-      - name: AWS-Zugang pruefen
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # alle Tags, fuer den Vergleich mit der laufenden Version
+
+      - name: Version pruefen
         run: |
-          if ! aws sts get-caller-identity >/dev/null 2>&1; then
-            echo "::error::AWS-Credentials fehlen oder sind abgelaufen. Secrets erneuern und diesen Workflow mit Version $VERSION manuell starten."
+          version="${INPUT_VERSION#v}"
+          # Eingabe pruefen: geht spaeter in einen Shell-Befehl auf der Instanz
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Ungueltige Version '$version' (erwartet: 1.2.3)"; exit 1
+          fi
+          git rev-parse -q --verify "refs/tags/v$version" >/dev/null || { echo "::error::Tag v$version existiert nicht"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      # Gate: manuell nach prod nur Versionen, die schon einmal freigegeben wurden (Rollback).
+      # Ein neuer Release kommt nur ueber die Freigabe im Release-Lauf nach prod; ein abgelehnter
+      # bleibt Pre-Release und kann so auch manuell nicht nach prod.
+      - name: Gate prod (nur freigegebene Versionen)
+        if: inputs.environment == 'prod' && github.event_name == 'workflow_dispatch'
+        run: |
+          pre=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json isPrerelease -q .isPrerelease)
+          if [ "$pre" != false ]; then
+            echo "::error::v$VERSION wurde nie fuer prod freigegeben (Pre-Release). Neue Releases gehen nur ueber die Freigabe im Release-Lauf nach prod."
             exit 1
           fi
 
-      # Jar von der Instanz selbst aus dem GitHub-Release laden und den Dienst neu starten
-      - name: Jar deployen (SSM)
+      - name: AWS-Zugang pruefen
+        run: |
+          if ! aws sts get-caller-identity >/dev/null 2>&1; then
+            echo "::error::AWS-Credentials fehlen oder sind abgelaufen. Secrets erneuern, dann diesen Job neu starten (Re-run) oder Deploy manuell starten."
+            exit 1
+          fi
+
+      # Vergleich mit der Version, die IN DIESER UMGEBUNG laeuft (nicht mit dem vorherigen Tag)
+      - name: Aenderungen gegenueber der laufenden Version
+        run: |
+          running_backend=$(curl -fsS --max-time 5 "$VERSION_URL" || echo unbekannt)
+          running_frontend=$(curl -fsS --max-time 5 "$PLAY_URL/version.txt" || echo unbekannt)
+
+          # Rueckgabe 0 = Teil muss deployt werden
+          changed() {   # $1 laufende Version, $2 Pfadmuster
+            if ! [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || ! git rev-parse -q --verify "refs/tags/v$1" >/dev/null; then
+              return 0                        # unbekannt (z. B. neue Umgebung): alles deployen
+            fi
+            [ "$1" = "$VERSION" ] && return 1  # laeuft schon
+            grep -Eq "$2" <<< "$(git diff --name-only "v$1" "v$VERSION")"
+          }
+          backend=false; frontend=false
+          # Backend = alles, was das Jar veraendert (inkl. Build-Dateien)
+          changed "$running_backend" '^(src/main/|build\.gradle$|settings\.gradle$|gradle\.properties$|gradle/|gradlew)' && backend=true
+          changed "$running_frontend" '^frontend/' && frontend=true
+
+          # erwartete Versionen nach dem Deployment (fuer die Smoke-Tests)
+          if [ "$backend" = true ]; then expected_backend=$VERSION; else expected_backend=$running_backend; fi
+          if [ "$frontend" = true ]; then expected_frontend=$VERSION; else expected_frontend=$running_frontend; fi
+          {
+            echo "BACKEND=$backend"; echo "FRONTEND=$frontend"
+            echo "EXPECTED_BACKEND=$expected_backend"; echo "EXPECTED_FRONTEND=$expected_frontend"
+          } >> "$GITHUB_ENV"
+          {
+            echo "### Deploy v$VERSION → $TARGET"
+            echo "| Teil | laeuft | deployen | danach |"; echo "| --- | --- | --- | --- |"
+            echo "| Backend | $running_backend | $backend | $expected_backend |"
+            echo "| Frontend | $running_frontend | $frontend | $expected_frontend |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Instanz laedt das Jar aus dem Release, Probestart, Dienst neu starten
+      - name: Backend deployen (SSM)
+        if: env.BACKEND == 'true'
         run: |
           id=$(aws ssm send-command --instance-ids "$INSTANCE_ID" \
                  --document-name AWS-RunShellScript \
@@ -105,53 +132,66 @@ jobs:
             exit 1
           fi
 
-      - name: Laufende Version pruefen
-        run: |
-          for i in $(seq 1 24); do
-            running=$(curl -fsS --max-time 5 "$VERSION_URL" || true)
-            [ "$running" = "$VERSION" ] && { echo "Backend laeuft in Version $running"; exit 0; }
-            echo "Versuch $i: Instanz meldet '${running:-keine Antwort}', erwartet $VERSION"; sleep 5
-          done
-          echo "::error::Die Instanz meldet nicht die Version $VERSION"; exit 1
-
-  frontend:
-    needs: changes
-    if: needs.changes.outputs.frontend == 'true'
-    runs-on: ubuntu-latest
-    env:
-      VERSION: ${{ needs.changes.outputs.version }}
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
-      AWS_DEFAULT_REGION: ${{ vars.AWS_REGION }}
-      S3_BUCKET: ${{ vars.S3_BUCKET }}
-      PLAY_URL: ${{ vars.PLAY_URL }}
-    steps:
-      - name: AWS-Zugang pruefen
-        run: |
-          if ! aws sts get-caller-identity >/dev/null 2>&1; then
-            echo "::error::AWS-Credentials fehlen oder sind abgelaufen. Secrets erneuern und diesen Workflow mit Version $VERSION manuell starten."
-            exit 1
-          fi
-
-      - name: Frontend-Archiv aus dem Release holen
+      # --delete entfernt verschwundene Dateien; config.js (von OpenTofu) bleibt wegen --exclude unberuehrt
+      - name: Frontend deployen
+        if: env.FRONTEND == 'true'
         run: |
           gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern 'tictactest-frontend-*.zip' --dir dl
           unzip -q dl/tictactest-frontend-*.zip -d site
+          aws s3 sync site "s3://$S3_BUCKET" --delete --exclude config.js
 
-      # --delete entfernt verschwundene Dateien; config.js (von OpenTofu) bleibt wegen --exclude unberuehrt
-      - name: In den Bucket synchronisieren
-        run: aws s3 sync site "s3://$S3_BUCKET" --delete --exclude config.js
-
-      - name: Ausgeliefertes Frontend pruefen
+      # Smoke-Tests: nur lesen, nichts veraendern; jeder Fehler laesst den Workflow fehlschlagen
+      - name: Smoke-Tests
         run: |
-          for i in $(seq 1 12); do
-            served=$(curl -fsS --max-time 5 "$PLAY_URL/version.txt" || true)
-            if [ "$served" = "$VERSION" ]; then
-              curl -fsS --max-time 5 -o /dev/null "$PLAY_URL/config.js"   # Konfiguration noch vorhanden?
-              echo "Frontend liefert Version $served"; exit 0
-            fi
-            echo "Versuch $i: Frontend meldet '${served:-keine Antwort}', erwartet $VERSION"; sleep 5
-          done
-          echo "::error::Das Frontend liefert nicht die Version $VERSION"; exit 1
+          report=smoke-report.md
+          echo "# Smoke-Tests $TARGET, v$VERSION ($(date -u +%FT%TZ))" > $report
+          echo "| | Pruefung |" >> $report; echo "| --- | --- |" >> $report
+          fail=0
+          check() {   # $1 Beschreibung, Rest: Befehl
+            local name="$1"; shift
+            if "$@"; then echo "| ✅ | $name |" >> $report; else echo "| ❌ | $name |" >> $report; fail=1; fi
+          }
+          wait_for() {   # $1 URL, $2 erwarteter Inhalt; bis zu 2 Minuten
+            for i in $(seq 1 24); do
+              [ "$(curl -fsS --max-time 5 "$1" || true)" = "$2" ] && return 0
+              sleep 5
+            done
+            return 1
+          }
+          config_ok() { curl -fsS --max-time 10 "$PLAY_URL/config.js" | grep -qF "$CONSOLE_URL"; }
+          jar_ok() {     # laeuft auf der Instanz genau die Datei aus dem Release?
+            gh release download "v$EXPECTED_BACKEND" --repo "$GITHUB_REPOSITORY" \
+              --pattern "tictactest-$EXPECTED_BACKEND.jar" --dir smoke-dl --clobber || return 1
+            want=$(sha256sum "smoke-dl/tictactest-$EXPECTED_BACKEND.jar" | cut -d' ' -f1)
+            id=$(aws ssm send-command --instance-ids "$INSTANCE_ID" --document-name AWS-RunShellScript \
+                   --parameters 'commands=["sha256sum /opt/tictactest/current.jar"]' \
+                   --query Command.CommandId --output text) || return 1
+            aws ssm wait command-executed --command-id "$id" --instance-id "$INSTANCE_ID" || return 1
+            got=$(aws ssm get-command-invocation --command-id "$id" --instance-id "$INSTANCE_ID" \
+                    --query StandardOutputContent --output text | cut -d' ' -f1)
+            echo "SHA-256 Release-Asset: $want / auf der Instanz: $got" | tee -a "$GITHUB_STEP_SUMMARY"
+            [ -n "$want" ] && [ "$want" = "$got" ]
+          }
+
+          check "Backend meldet Version $EXPECTED_BACKEND" wait_for "$VERSION_URL" "$EXPECTED_BACKEND"
+          check "Frontend meldet Version $EXPECTED_FRONTEND" wait_for "$PLAY_URL/version.txt" "$EXPECTED_FRONTEND"
+          check "Frontend-Startseite erreichbar" curl -fsS -o /dev/null --max-time 10 "$PLAY_URL/"
+          check "config.js zeigt auf die Web-Konsole dieser Umgebung" config_ok
+          check "Web-Konsole erreichbar" curl -fsS -o /dev/null --max-time 10 "$CONSOLE_URL/"
+          check "Jar auf der Instanz = Release-Asset v$EXPECTED_BACKEND" jar_ok
+
+          cat $report >> "$GITHUB_STEP_SUMMARY"
+          exit $fail
+
+      - name: Testreport ablegen
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-report-${{ inputs.environment }}
+          path: smoke-report.md
+          if-no-files-found: ignore
+
+      # erst jetzt gilt der Release als freigegeben und auf prod: Pre-Release-Markierung entfernen
+      - name: Release als freigegeben markieren
+        if: inputs.environment == 'prod'
+        run: gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --prerelease=false

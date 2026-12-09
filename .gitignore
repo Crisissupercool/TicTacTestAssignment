@@ -4,10 +4,10 @@
 !.devcontainer/
 
 # OpenTofu: State und Provider-Cache bleiben lokal (enthalten Ressourcendetails), das Lock-File gehoert ins Repo
-infra/.terraform/
+.terraform/
 *.tfstate
 *.tfstate.*
-!infra/.terraform.lock.hcl
+!infra/envs/*/.terraform.lock.hcl
 
 build/
 !**/src/main/**/build/

@@ -1,3 +1,15 @@
+# Modul: eine vollstaendige TicTacTest-Umgebung. Pro Umgebung ruft ein Root-Modul unter
+# infra/envs/<umgebung>/ dieses Modul auf (eigener State, eigene Werte).
+
+locals {
+  name = "tictactest-${var.environment}"
+  tags = {
+    Name        = local.name
+    Project     = "tictactest"
+    Environment = var.environment
+  }
+}
+
 ############################################################
 # Instanz und Web-Konsole
 ############################################################
@@ -27,9 +39,16 @@ data "aws_ami" "al2023" {
 
 # Nur HTTP. Kein SSH: Befehle auf der Instanz laufen ueber AWS Systems Manager (SSM).
 resource "aws_security_group" "console" {
-  name_prefix = "tictactest-"
+  name_prefix = "${local.name}-"
   description = "TicTacTest Web-Konsole"
   vpc_id      = data.aws_vpc.default.id
+  tags        = local.tags
+
+  # ein neuer Name erzwingt eine neue Security Group: zuerst die neue anlegen und der
+  # Instanz zuweisen, dann die alte loeschen (sie ist sonst noch in Gebrauch)
+  lifecycle {
+    create_before_destroy = true
+  }
 
   ingress {
     description = "HTTP: nginx liefert Web-Konsole (WebSocket) und /version.txt"
@@ -49,7 +68,8 @@ resource "aws_security_group" "console" {
 }
 
 resource "aws_instance" "console" {
-  ami                    = data.aws_ami.al2023.id
+  # feste AMI fuer gleiche Betriebssystem-Version in allen Umgebungen; ohne Angabe das neueste Image
+  ami                    = coalesce(var.ami_id, data.aws_ami.al2023.id)
   instance_type          = var.instance_type
   iam_instance_profile   = data.aws_iam_instance_profile.lab.name
   vpc_security_group_ids = [aws_security_group.console.id]
@@ -76,15 +96,17 @@ resource "aws_instance" "console" {
     ignore_changes = [ami]
   }
 
-  tags = {
-    Name = "tictactest"
-  }
+  # prod: Schutz gegen versehentliches Loeschen (Konsole, API und tofu destroy schlagen fehl)
+  disable_api_termination = var.environment == "prod"
+
+  tags = local.tags
 }
 
 # feste Adresse, ueberlebt Stopp und Start der Learner-Lab-Session
 resource "aws_eip" "console" {
   domain   = "vpc"
   instance = aws_instance.console.id
+  tags     = local.tags
 }
 
 ############################################################
@@ -96,7 +118,7 @@ resource "aws_eip" "console" {
 # Service Control Policy des Learner Labs verbietet s3:GetBucketObjectLockConfiguration.
 # CloudFormation legt den Bucket an, ohne diese Einstellung zu lesen.
 resource "aws_cloudformation_stack" "frontend" {
-  name = "tictactest-frontend"
+  name = coalesce(var.frontend_stack_name, "${local.name}-frontend")
 
   # kein BucketName: CloudFormation vergibt einen weltweit eindeutigen Namen
   template_body = jsonencode({
@@ -161,6 +183,7 @@ resource "aws_s3_object" "config" {
   content_type = "application/javascript"
   content      = <<-EOT
     window.TICTACTEST_CONFIG = {
+      environment: "${var.environment}",
       consoleUrl: "http://${aws_eip.console.public_ip}",
       versionUrl: "http://${aws_eip.console.public_ip}/version.txt",
     };
